@@ -1,8 +1,6 @@
-import re
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
 # ---------------------------------------------------------
@@ -15,7 +13,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Esquema esperado del archivo experto.csv
 EXPECTED_COLUMNS = [
     "id_estudiante",
     "facultad",
@@ -47,7 +44,6 @@ CATEGORICAL_COLS_BASE = [
     "uso_tutorias",
 ]
 
-# Diccionario para normalizar números escritos en texto (ej. "Cuatro punto cinco" -> 4.5)
 SPANISH_NUMBERS = {
     "cero": 0.0,
     "uno": 1.0,
@@ -64,28 +60,55 @@ SPANISH_NUMBERS = {
 }
 
 
-def parse_text_number(val):
+def is_text_dtype(series: pd.Series) -> bool:
+    """Detecta dtypes de texto clásicos (object) o de Arrow/String en pandas modernos."""
+    dtype_str = str(series.dtype).lower()
+    return (
+        pd.api.types.is_object_dtype(series)
+        or pd.api.types.is_string_dtype(series)
+        or "string" in dtype_str
+        or "arrow" in dtype_str
+    )
+
+
+def parse_text_number(val) -> float:
     """Convierte valores numéricos o en texto en español (ej. 'Cuatro punto cinco') a float."""
-    if pd.isna(val):
+    if val is None or (isinstance(val, float) and np.isnan(val)):
         return np.nan
-    if isinstance(val, (int, float)):
+    try:
+        if pd.isna(val):
+            return np.nan
+    except (TypeError, ValueError):
+        pass
+
+    if isinstance(val, (int, float, np.number)):
         return float(val)
 
     s = str(val).strip().lower().replace(",", ".")
+    if s in ("", "nan", "none", "null", "na"):
+        return np.nan
+
     try:
         return float(s)
     except ValueError:
         pass
 
-    # Manejo de expresiones tipo "cuatro punto cinco" o "tres"
     if "punto" in s:
         parts = [p.strip() for p in s.split("punto")]
         if len(parts) == 2 and parts[0] in SPANISH_NUMBERS and parts[1] in SPANISH_NUMBERS:
-            return SPANISH_NUMBERS[parts[0]] + (SPANISH_NUMBERS[parts[1]] / 10.0)
+            return float(SPANISH_NUMBERS[parts[0]] + (SPANISH_NUMBERS[parts[1]] / 10.0))
     elif s in SPANISH_NUMBERS:
-        return SPANISH_NUMBERS[s]
+        return float(SPANISH_NUMBERS[s])
 
     return np.nan
+
+
+def to_clean_float_series(series: pd.Series, parse_text: bool = True) -> pd.Series:
+    """Convierte cualquier Serie (incluyendo dtypes Arrow/String) de forma segura a float64."""
+    if parse_text and is_text_dtype(series):
+        parsed = series.apply(parse_text_number)
+        return pd.to_numeric(parsed, errors="coerce").astype("float64")
+    return pd.to_numeric(series, errors="coerce").astype("float64")
 
 
 def validate_schema(df: pd.DataFrame):
@@ -115,32 +138,28 @@ def preprocess_dataframe(
 
     # 1. Limpieza de cadenas de texto
     if strip_text:
-        obj_cols = df.select_dtypes(include="object").columns
-        for col in obj_cols:
-            df[col] = df[col].astype(str).str.strip()
-            df.loc[df[col].isin(["nan", "None", ""]), col] = np.nan
+        for col in df.columns:
+            if is_text_dtype(df[col]) and col not in NUMERIC_COLS_BASE:
+                s_clean = df[col].astype("string").str.strip()
+                s_clean = s_clean.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA, "NaN": pd.NA})
+                df[col] = s_clean
         logs.append("Espacios en blanco eliminados en columnas de texto.")
 
-    # 2. Conversión de notas escritas en texto a numérico (ej. nota_corte1)
-    if parse_text_nums:
-        for col in NUMERIC_COLS_BASE:
-            if col in df.columns and df[col].dtype == "object":
-                before_na = df[col].isna().sum()
-                df[col] = df[col].apply(parse_text_number)
-                after_na = df[col].isna().sum()
-                converted = (df_raw[col].notna().sum()) - (len(df) - after_na)
+    # 2. Conversión de columnas numéricas a float64
+    for col in NUMERIC_COLS_BASE:
+        if col in df.columns:
+            before_na = int(df[col].isna().sum())
+            df[col] = to_clean_float_series(df[col], parse_text=parse_text_nums)
+            after_na = int(df[col].isna().sum())
+            if parse_text_nums:
                 logs.append(
-                    f"Columna '{col}' convertida de texto a numérico (nulos resultantes: {after_na})."
+                    f"Columna '{col}' convertida a float64 (nulos previos: {before_na}, nulos actuales: {after_na})."
                 )
-    else:
-        for col in NUMERIC_COLS_BASE:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
 
     # 3. Eliminación de duplicados
     if drop_duplicates:
-        dup_rows = df.duplicated().sum()
-        dup_ids = df["id_estudiante"].duplicated().sum() if "id_estudiante" in df.columns else 0
+        dup_rows = int(df.duplicated().sum())
+        dup_ids = int(df["id_estudiante"].duplicated().sum()) if "id_estudiante" in df.columns else 0
         df = df.drop_duplicates()
         if "id_estudiante" in df.columns:
             df = df.drop_duplicates(subset=["id_estudiante"], keep="first")
@@ -149,82 +168,93 @@ def preprocess_dataframe(
         )
 
     # 4. Imputación de valores faltantes
-    num_cols = [c for c in df.select_dtypes(include=[np.number]).columns]
-    cat_cols = [c for c in df.select_dtypes(exclude=[np.number]).columns if c not in ["id_estudiante", "comentario_retro"]]
+    num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    cat_cols = [
+        c
+        for c in df.columns
+        if c not in num_cols and c not in ["id_estudiante", "comentario_retro"]
+    ]
 
     for col in num_cols:
-        null_count = df[col].isna().sum()
+        df[col] = df[col].astype("float64")
+        null_count = int(df[col].isna().sum())
         if null_count > 0:
             if impute_num_method == "Mediana":
-                val = df[col].median()
-                df[col] = df[col].fillna(val)
+                val = float(df[col].median())
+                df[col] = df[col].fillna(val).astype("float64")
                 logs.append(f"'{col}': {null_count} nulos imputados con Mediana ({val:.2f}).")
             elif impute_num_method == "Media":
-                val = df[col].mean()
-                df[col] = df[col].fillna(val)
+                val = float(df[col].mean())
+                df[col] = df[col].fillna(val).astype("float64")
                 logs.append(f"'{col}': {null_count} nulos imputados con Media ({val:.2f}).")
             elif impute_num_method == "Cero (0)":
-                df[col] = df[col].fillna(0.0)
+                df[col] = df[col].fillna(0.0).astype("float64")
                 logs.append(f"'{col}': {null_count} nulos imputados con 0.")
             elif impute_num_method == "Eliminar filas con nulos":
                 df = df.dropna(subset=[col])
                 logs.append(f"'{col}': {null_count} filas con nulos eliminadas.")
 
     for col in cat_cols:
-        null_count = df[col].isna().sum()
+        null_count = int(df[col].isna().sum())
         if null_count > 0:
-            if impute_cat_method == "Moda":
-                mode_val = df[col].mode()[0]
+            non_null = df[col].dropna()
+            if impute_cat_method == "Moda" and not non_null.empty:
+                mode_val = non_null.mode().iloc[0]
                 df[col] = df[col].fillna(mode_val)
                 logs.append(f"'{col}': {null_count} nulos imputados con Moda ('{mode_val}').")
-            elif impute_cat_method == "Etiqueta 'Desconocido'":
+            else:
                 df[col] = df[col].fillna("Desconocido")
                 logs.append(f"'{col}': {null_count} nulos etiquetados como 'Desconocido'.")
 
-    # 5. Restricción de dominio lógico (ej. notas entre 0 y 5, asistencia entre 0 y 100)
+    # 5. Restricción de dominio lógico (garantizando float64 antes de clip)
     if clip_academic_bounds:
         if "asistencia_pct" in df.columns:
-            df["asistencia_pct"] = df["asistencia_pct"].clip(0, 100)
+            df["asistencia_pct"] = pd.to_numeric(df["asistencia_pct"], errors="coerce").astype("float64").clip(0.0, 100.0)
         for nota_col in ["nota_corte1", "nota_corte2", "nota_final"]:
             if nota_col in df.columns:
-                df[nota_col] = df[nota_col].clip(0.0, 5.0)
+                df[nota_col] = pd.to_numeric(df[nota_col], errors="coerce").astype("float64").clip(0.0, 5.0)
         for pos_col in ["horas_biblioteca_virtual", "clics_material_extra"]:
             if pos_col in df.columns:
-                df[pos_col] = df[pos_col].clip(lower=0.0)
+                df[pos_col] = pd.to_numeric(df[pos_col], errors="coerce").astype("float64").clip(lower=0.0)
         logs.append("Reglas de dominio aplicadas (notas [0-5], asistencia [0-100%], valores >= 0).")
 
     # 6. Detección y tratamiento de valores atípicos (Outliers)
     outlier_summary = []
     if outlier_method != "Ninguno" and outlier_cols:
         for col in outlier_cols:
-            if col not in df.columns or not pd.api.types.is_numeric_dtype(df[col]):
+            if col not in df.columns:
+                continue
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+            valid_series = df[col].dropna()
+            if valid_series.empty:
                 continue
 
             if outlier_method == "Rango Intercuartílico (IQR)":
-                q1 = df[col].quantile(0.25)
-                q3 = df[col].quantile(0.75)
+                q1 = float(valid_series.quantile(0.25))
+                q3 = float(valid_series.quantile(0.75))
                 iqr = q3 - q1
-                lower_bound = q1 - iqr_factor * iqr
-                upper_bound = q3 + iqr_factor * iqr
-            else:  # Z-Score
-                mean = df[col].mean()
-                std = df[col].std()
-                lower_bound = mean - z_threshold * std
-                upper_bound = mean + z_threshold * std
+                lower_bound = float(q1 - iqr_factor * iqr)
+                upper_bound = float(q3 + iqr_factor * iqr)
+            else:
+                mean = float(valid_series.mean())
+                std = float(valid_series.std())
+                lower_bound = float(mean - z_threshold * std)
+                upper_bound = float(mean + z_threshold * std)
 
             mask_outliers = (df[col] < lower_bound) | (df[col] > upper_bound)
-            n_out = int(mask_outliers.sum())
+            n_out = int(mask_outliers.fillna(False).sum())
 
             if n_out > 0:
                 if outlier_action == "Winsorizar (Limitar a umbrales)":
-                    df[col] = df[col].clip(lower=lower_bound, upper=upper_bound)
+                    df[col] = df[col].clip(lower=lower_bound, upper=upper_bound).astype("float64")
                     action_txt = f"Limitados a [{lower_bound:.2f}, {upper_bound:.2f}]"
                 elif outlier_action == "Reemplazar por Mediana":
-                    med = df[col].median()
-                    df.loc[mask_outliers, col] = med
+                    med = float(valid_series.median())
+                    df.loc[mask_outliers.fillna(False), col] = med
+                    df[col] = df[col].astype("float64")
                     action_txt = f"Reemplazados por mediana ({med:.2f})"
                 elif outlier_action == "Eliminar filas atípicas":
-                    df = df[~mask_outliers]
+                    df = df[~mask_outliers.fillna(False)]
                     action_txt = "Filas eliminadas"
                 else:
                     action_txt = "Solo marcados (sin modificar)"
@@ -252,7 +282,6 @@ st.markdown(
     "imputación y control de atípicos desde el panel lateral y explora las tendencias de forma dinámica."
 )
 
-# --- 1. CARGA DE ARCHIVO (DRAG & DROP O BOTÓN) ---
 with st.sidebar:
     st.header("1. Carga de Datos")
     uploaded_file = st.file_uploader(
@@ -261,12 +290,9 @@ with st.sidebar:
         help="Debe mantener la estructura de columnas de experto.csv",
     )
 
-    use_sample = False
     if uploaded_file is None:
-        st.info("Puedes arrastrar tu archivo arriba o usar el archivo local por defecto si existe en el directorio.")
         try:
             df_initial = pd.read_csv("experto.csv")
-            use_sample = True
             st.success("Cargado automáticamente: `experto.csv`")
         except FileNotFoundError:
             st.warning("Por favor carga un archivo CSV para comenzar.")
@@ -278,7 +304,6 @@ with st.sidebar:
             st.error(f"Error al leer el archivo CSV: {e}")
             st.stop()
 
-    # Validación de estructura
     is_valid, missing_cols, extra_cols = validate_schema(df_initial)
     if not is_valid:
         st.error(f"❌ Estructura inválida. Faltan columnas obligatorias: {', '.join(missing_cols)}")
@@ -286,14 +311,12 @@ with st.sidebar:
     if extra_cols:
         st.warning(f"⚠️ Columnas adicionales detectadas: {', '.join(extra_cols)}")
 
-    # --- 2. SELECCIÓN Y GESTIÓN DE COLUMNAS ---
     st.divider()
     st.header("2. Selección de Columnas")
     selected_cols = st.multiselect(
         "Columnas activas para análisis:",
         options=list(df_initial.columns),
         default=list(df_initial.columns),
-        help="Deselecciona las columnas que deseas excluir del dataset procesado.",
     )
     if not selected_cols:
         st.error("Debes seleccionar al menos una columna.")
@@ -301,7 +324,6 @@ with st.sidebar:
 
     df_working = df_initial[selected_cols].copy()
 
-    # --- 3. LIMPIEZA E IMPUTACIÓN ---
     st.divider()
     st.header("3. Limpieza e Imputación")
     parse_text_nums = st.checkbox(
@@ -327,7 +349,6 @@ with st.sidebar:
         index=0,
     )
 
-    # --- 4. AJUSTE DE ATÍPICOS (OUTLIERS) ---
     st.divider()
     st.header("4. Ajuste de Valores Atípicos")
     available_num_cols = [c for c in NUMERIC_COLS_BASE if c in df_working.columns]
@@ -351,7 +372,6 @@ with st.sidebar:
             max_value=3.5,
             value=1.5,
             step=0.1,
-            help="1.5 es el estándar de Tukey; 3.0 detecta solo atípicos extremos.",
         )
     elif outlier_method == "Z-Score (Desviación Estándar)":
         z_threshold = st.slider(
@@ -373,7 +393,6 @@ with st.sidebar:
         index=0,
     )
 
-# Ejecutar preproceso
 df_clean, process_logs, df_outliers_report = preprocess_dataframe(
     df_raw=df_working,
     parse_text_nums=parse_text_nums,
@@ -413,7 +432,6 @@ tab_prep, tab_eda, tab_trends, tab_export = st.tabs(
     ]
 )
 
-# === TAB 1: PREPROCESO Y AUDITORÍA ===
 with tab_prep:
     st.subheader("Bitácora de Transformaciones Aplicadas")
     for log in process_logs:
@@ -425,8 +443,8 @@ with tab_prep:
         nulls_comp = pd.DataFrame(
             {
                 "Columna": df_working.columns,
-                "Nulos Originales": df_working.isna().sum().values,
-                "Nulos Tras Proceso": df_clean.isna().sum().values,
+                "Nulos Originales": [int(df_working[c].isna().sum()) for c in df_working.columns],
+                "Nulos Tras Proceso": [int(df_clean[c].isna().sum()) if c in df_clean.columns else 0 for c in df_working.columns],
             }
         )
         st.dataframe(nulls_comp, use_container_width=True, hide_index=True)
@@ -439,18 +457,19 @@ with tab_prep:
             st.info("No se detectaron valores atípicos bajo los umbrales configurados.")
 
     st.subheader("Comparación Visual: Antes vs. Después del Ajuste de Atípicos")
-    num_available = df_clean.select_dtypes(include=[np.number]).columns.tolist()
+    num_available = [c for c in df_clean.columns if pd.api.types.is_numeric_dtype(df_clean[c])]
     if num_available:
         col_box = st.selectbox(
             "Selecciona la variable numérica para comparar distribución:",
             options=num_available,
             key="box_compare_col",
         )
-        raw_series = pd.to_numeric(df_working[col_box].apply(parse_text_number), errors="coerce")
+        raw_series = to_clean_float_series(df_working[col_box], parse_text=parse_text_nums)
+        clean_series = df_clean[col_box].astype("float64")
         comp_df = pd.DataFrame(
             {
-                "Valor": pd.concat([raw_series, df_clean[col_box]], ignore_index=True),
-                "Estado": ["Original"] * len(raw_series) + ["Procesado"] * len(df_clean[col_box]),
+                "Valor": pd.concat([raw_series, clean_series], ignore_index=True),
+                "Estado": ["Original"] * len(raw_series) + ["Procesado"] * len(clean_series),
             }
         )
         fig_comp = px.box(
@@ -464,7 +483,6 @@ with tab_prep:
         )
         st.plotly_chart(fig_comp, use_container_width=True)
 
-# === TAB 2: ANÁLISIS EXPLORATORIO (EDA) ===
 with tab_eda:
     st.subheader("Estadísticas Descriptivas del Dataset Limpio")
     st.dataframe(df_clean.describe().T.round(3), use_container_width=True)
@@ -472,16 +490,27 @@ with tab_eda:
     st.divider()
     st.subheader("Configuración de Visualización Univariada y Agrupada")
 
-    num_cols_clean = df_clean.select_dtypes(include=[np.number]).columns.tolist()
+    num_cols_clean = [c for c in df_clean.columns if pd.api.types.is_numeric_dtype(df_clean[c])]
     cat_cols_clean = [c for c in CATEGORICAL_COLS_BASE if c in df_clean.columns]
 
     ctrl1, ctrl2, ctrl3, ctrl4 = st.columns(4)
     with ctrl1:
-        eda_num_var = st.selectbox("Variable Numérica:", options=num_cols_clean, index=len(num_cols_clean)-1 if num_cols_clean else 0)
+        eda_num_var = st.selectbox(
+            "Variable Numérica:",
+            options=num_cols_clean,
+            index=len(num_cols_clean) - 1 if num_cols_clean else 0,
+        )
     with ctrl2:
-        eda_cat_var = st.selectbox("Agrupar / Segmentar por:", options=["Ninguna"] + cat_cols_clean, index=1 if cat_cols_clean else 0)
+        eda_cat_var = st.selectbox(
+            "Agrupar / Segmentar por:",
+            options=["Ninguna"] + cat_cols_clean,
+            index=1 if cat_cols_clean else 0,
+        )
     with ctrl3:
-        chart_type = st.selectbox("Tipo de Gráfico:", options=["Histograma + KDE/Box", "Diagrama de Caja (Boxplot)", "Gráfico de Violín"])
+        chart_type = st.selectbox(
+            "Tipo de Gráfico:",
+            options=["Histograma + KDE/Box", "Diagrama de Caja (Boxplot)", "Gráfico de Violín"],
+        )
     with ctrl4:
         n_bins = st.slider("Número de intervalos (Bins):", min_value=5, max_value=50, value=20)
 
@@ -520,13 +549,12 @@ with tab_eda:
             )
         st.plotly_chart(fig_eda, use_container_width=True)
 
-    # Análisis de frecuencias categóricas
     if cat_cols_clean:
         st.subheader("Distribución de Variables Categóricas")
         cat_selected = st.selectbox("Selecciona categoría a inspeccionar:", options=cat_cols_clean, key="cat_freq_sel")
-        freq_df = df_clean[cat_selected].value_counts().reset_index()
+        freq_df = df_clean[cat_selected].value_counts(dropna=False).reset_index()
         freq_df.columns = [cat_selected, "Cantidad"]
-        freq_df["Porcentaje (%)"] = (freq_df["Cantidad"] / len(df_clean) * 100).round(2)
+        freq_df["Porcentaje (%)"] = (freq_df["Cantidad"] / max(len(df_clean), 1) * 100).round(2)
 
         c_bar, c_pie = st.columns(2)
         with c_bar:
@@ -540,10 +568,9 @@ with tab_eda:
                 use_container_width=True,
             )
 
-# === TAB 3: TENDENCIAS Y CORRELACIONES ===
 with tab_trends:
     st.subheader("Análisis de Tendencias y Relaciones entre Variables")
-    num_cols_clean = df_clean.select_dtypes(include=[np.number]).columns.tolist()
+    num_cols_clean = [c for c in df_clean.columns if pd.api.types.is_numeric_dtype(df_clean[c])]
     cat_cols_clean = [c for c in CATEGORICAL_COLS_BASE if c in df_clean.columns]
 
     if len(num_cols_clean) >= 2:
@@ -555,21 +582,33 @@ with tab_trends:
         with t3:
             color_trend = st.selectbox("Color por categoría:", options=["Ninguna"] + cat_cols_clean, index=1 if cat_cols_clean else 0)
         with t4:
-            trendline_opt = st.selectbox("Línea de tendencia:", options=["ols", "lowess", "Ninguna"], index=0, help="OLS = Regresión Lineal; LOWESS = Suavizado local")
+            trendline_opt = st.selectbox("Línea de tendencia:", options=["ols", "lowess", "Ninguna"], index=0)
 
-        fig_scatter = px.scatter(
-            df_clean,
-            x=x_axis,
-            y=y_axis,
-            color=None if color_trend == "Ninguna" else color_trend,
-            trendline=None if trendline_opt == "Ninguna" else trendline_opt,
-            hover_data=[c for c in ["id_estudiante", "facultad", "nota_final"] if c in df_clean.columns],
-            title=f"Tendencia: {y_axis} vs. {x_axis}",
-            opacity=0.8,
-        )
-        st.plotly_chart(fig_scatter, use_container_width=True)
+        try:
+            fig_scatter = px.scatter(
+                df_clean,
+                x=x_axis,
+                y=y_axis,
+                color=None if color_trend == "Ninguna" else color_trend,
+                trendline=None if trendline_opt == "Ninguna" else trendline_opt,
+                hover_data=[c for c in ["id_estudiante", "facultad", "nota_final"] if c in df_clean.columns],
+                title=f"Tendencia: {y_axis} vs. {x_axis}",
+                opacity=0.8,
+            )
+            st.plotly_chart(fig_scatter, use_container_width=True)
+        except Exception as e:
+            st.warning(f"No se pudo calcular la línea de tendencia ({trendline_opt}): {e}. Mostrando dispersión sin tendencia.")
+            fig_scatter = px.scatter(
+                df_clean,
+                x=x_axis,
+                y=y_axis,
+                color=None if color_trend == "Ninguna" else color_trend,
+                hover_data=[c for c in ["id_estudiante", "facultad", "nota_final"] if c in df_clean.columns],
+                title=f"Dispersión: {y_axis} vs. {x_axis}",
+                opacity=0.8,
+            )
+            st.plotly_chart(fig_scatter, use_container_width=True)
 
-        # Evolución de notas por corte si están presentes
         notas_presentes = [c for c in ["nota_corte1", "nota_corte2", "nota_final"] if c in df_clean.columns]
         if len(notas_presentes) >= 2:
             st.subheader("Evolución Promedio de Calificaciones por Corte")
@@ -578,8 +617,13 @@ with tab_trends:
                 options=cat_cols_clean if cat_cols_clean else ["General"],
             )
             if group_evol != "General":
-                evol_df = df_clean.groupby(group_evol)[notas_presentes].mean().reset_index()
-                evol_long = evol_df.melt(id_vars=group_evol, value_vars=notas_presentes, var_name="Evaluación", value_name="Nota Promedio")
+                evol_df = df_clean.groupby(group_evol, as_index=False)[notas_presentes].mean()
+                evol_long = evol_df.melt(
+                    id_vars=group_evol,
+                    value_vars=notas_presentes,
+                    var_name="Evaluación",
+                    value_name="Nota Promedio",
+                )
                 fig_line = px.line(
                     evol_long,
                     x="Evaluación",
@@ -595,7 +639,6 @@ with tab_trends:
             fig_line.update_yaxes(range=[0, 5.2])
             st.plotly_chart(fig_line, use_container_width=True)
 
-        # Matriz de Correlación
         st.subheader("Mapa de Calor de Correlaciones")
         corr_method = st.selectbox("Método de correlación:", options=["pearson", "spearman", "kendall"], index=0)
         corr_matrix = df_clean[num_cols_clean].corr(method=corr_method)
@@ -609,7 +652,6 @@ with tab_trends:
         )
         st.plotly_chart(fig_corr, use_container_width=True)
 
-# === TAB 4: DATOS Y DESCARGA ===
 with tab_export:
     st.subheader("Vista Previa del Dataset Procesado")
     st.dataframe(df_clean, use_container_width=True)

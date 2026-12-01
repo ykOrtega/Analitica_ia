@@ -1,13 +1,15 @@
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import plotly.express as px
+from openai import OpenAI
 import streamlit as st
 
 # ---------------------------------------------------------
 # CONFIGURACIÓN DE PÁGINA
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Preproceso y EDA - Biomecánica (Jaipur vs. Prototipo)",
+    page_title="Preproceso, EDA y Asistente LLM - Biomecánica",
     page_icon="🦶",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -47,6 +49,21 @@ BIOMECH_NUMERIC_COLS = [
 ]
 
 CATEGORICAL_META_COLS = ["Terreno", "Sujeto", "Variable"]
+
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "Personalizado...",
+]
+
+OPENAI_MODELS = [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    "Personalizado...",
+]
 
 
 def is_text_series(series: pd.Series) -> bool:
@@ -116,7 +133,6 @@ def preprocess_biomech_df(
     df = df_raw.copy()
     logs = []
 
-    # 1. Limpieza de cadenas en columnas categóricas / texto
     if strip_strings:
         for col in df.columns:
             if col not in BIOMECH_NUMERIC_COLS and is_text_series(df[col]):
@@ -125,26 +141,22 @@ def preprocess_biomech_df(
                 df[col] = s
         logs.append("Espacios en blanco eliminados y cadenas vacías normalizadas a nulos.")
 
-    # 2. Propagación hacia adelante (ffill) de 'Terreno' en bloques de registros
     if ffill_terreno and "Terreno" in df.columns:
         before_na = int(df["Terreno"].isna().sum())
         df["Terreno"] = df["Terreno"].ffill()
         after_na = int(df["Terreno"].isna().sum())
         logs.append(f"'Terreno' propagado hacia adelante (ffill): nulos {before_na} -> {after_na}.")
 
-    # 3. Conversión explícita de métricas biomecánicas a float64
     for col in BIOMECH_NUMERIC_COLS:
         if col in df.columns:
             df[col] = to_float64_series(df[col])
     logs.append("Variables biomecánicas verificadas y convertidas a float64.")
 
-    # 4. Eliminación de duplicados
     if drop_dups:
         dup_count = int(df.duplicated().sum())
         df = df.drop_duplicates()
         logs.append(f"Filas duplicadas exactas eliminadas: {dup_count}.")
 
-    # 5. Imputación de valores faltantes
     num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
     cat_cols = [c for c in df.columns if c not in num_cols]
 
@@ -179,7 +191,6 @@ def preprocess_biomech_df(
                 df[col] = df[col].fillna("Sin_Dato")
                 logs.append(f"'{col}': {n_na} nulos imputados con 'Sin_Dato'.")
 
-    # 6. Detección y ajuste de atípicos
     outlier_records = []
     if outlier_method != "Ninguno" and outlier_cols:
         for col in outlier_cols:
@@ -196,7 +207,7 @@ def preprocess_biomech_df(
                 iqr = q3 - q1
                 low = float(q1 - iqr_factor * iqr)
                 high = float(q3 + iqr_factor * iqr)
-            else:  # Z-Score
+            else:
                 mu = float(s_valid.mean())
                 sd = float(s_valid.std())
                 low = float(mu - z_threshold * sd)
@@ -234,13 +245,126 @@ def preprocess_biomech_df(
     return df, logs, pd.DataFrame(outlier_records)
 
 
+def build_eda_context(
+    df_initial: pd.DataFrame,
+    df_clean: pd.DataFrame,
+    df_viz: pd.DataFrame,
+    prep_logs: list,
+    df_out_report: pd.DataFrame,
+    var_filter: str,
+) -> str:
+    """Construye un resumen estructurado y conciso del EDA actual para el LLM."""
+    num_cols = [c for c in df_viz.columns if pd.api.types.is_numeric_dtype(df_viz[c])]
+    parts = [
+        f"Filas originales: {len(df_initial)} | Filas tras preproceso: {len(df_clean)} | Filas en vista EDA: {len(df_viz)}",
+        f"Filtro activo en 'Variable': {var_filter}",
+        "Pasos de preproceso:\n- " + "\n- ".join(prep_logs if prep_logs else ["Sin cambios"]),
+    ]
+
+    if not df_out_report.empty:
+        parts.append("Resumen de atípicos:\n" + df_out_report.to_string(index=False))
+    else:
+        parts.append("Resumen de atípicos: Ninguno detectado con los umbrales actuales.")
+
+    if num_cols:
+        desc = df_viz[num_cols].describe().T[["count", "mean", "std", "min", "50%", "max"]].round(4)
+        parts.append("Estadísticas descriptivas (vista EDA):\n" + desc.to_string())
+
+        if "Sujeto" in df_viz.columns:
+            by_subj = df_viz.groupby("Sujeto", dropna=False)[num_cols[:6]].mean().round(4)
+            parts.append("Promedio por Sujeto (primeras 6 métricas):\n" + by_subj.to_string())
+
+        if "Terreno" in df_viz.columns and len(num_cols) >= 2:
+            by_terr = df_viz.groupby("Terreno", dropna=False)[num_cols[:4]].mean().round(4)
+            parts.append("Promedio por Terreno (primeras 4 métricas):\n" + by_terr.to_string())
+
+        corr = df_viz[num_cols].corr(numeric_only=True)
+        pairs = []
+        for i in range(len(num_cols)):
+            for j in range(i + 1, len(num_cols)):
+                val = corr.iloc[i, j]
+                if pd.notna(val):
+                    pairs.append((abs(val), float(val), num_cols[i], num_cols[j]))
+        pairs.sort(reverse=True)
+        if pairs:
+            top_corr = [f"{a} vs {b}: r={r:.3f}" for _, r, a, b in pairs[:6]]
+            parts.append("Correlaciones más fuertes:\n- " + "\n- ".join(top_corr))
+
+    return "\n\n".join(parts)
+
+
+def get_llm_client(provider: str, api_key: str) -> OpenAI:
+    """Crea un cliente OpenAI apuntando a Groq o a OpenAI según el proveedor elegido."""
+    clean_key = api_key.strip()
+    if provider == "Groq":
+        return OpenAI(api_key=clean_key, base_url="https://api.groq.com/openai/v1")
+    return OpenAI(api_key=clean_key)
+
+
+def ask_llm(
+    provider: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    temperature: float = 0.3,
+) -> str:
+    """Envía mensajes al chat completion del proveedor seleccionado."""
+    client = get_llm_client(provider, api_key)
+    temp_val = max(0.01, float(temperature)) if provider == "Groq" else float(temperature)
+    resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=temp_val,
+    )
+    return resp.choices[0].message.content
+
+
+def format_findings_export(
+    findings_text: str,
+    chat_history: list,
+    provider: str,
+    model: str,
+    var_filter: str,
+) -> str:
+    """Genera un documento Markdown consolidado con hallazgos y conversación del EDA."""
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# Reporte de Hallazgos y Análisis EDA (Jaipur vs. Prototipo)",
+        f"- **Fecha de generación:** {stamp}",
+        f"- **Proveedor LLM:** {provider}",
+        f"- **Modelo:** {model}",
+        f"- **Filtro 'Variable' activo:** {var_filter}",
+        "",
+        "## Hallazgos Generados por el LLM",
+        findings_text if findings_text else "_Aún no se han generado hallazgos._",
+        "",
+        "## Historial de Chat sobre el EDA",
+    ]
+    if chat_history:
+        for msg in chat_history:
+            role_label = "Usuario" if msg["role"] == "user" else "Asistente LLM"
+            lines.append(f"### {role_label}\n{msg['content']}\n")
+    else:
+        lines.append("_Sin preguntas registradas en el chat._\n")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------
+# ESTADO DE SESIÓN PARA HALLAZGOS Y CHAT
+# ---------------------------------------------------------
+if "llm_findings" not in st.session_state:
+    st.session_state.llm_findings = ""
+if "eda_chat_messages" not in st.session_state:
+    st.session_state.eda_chat_messages = []
+
+
 # ---------------------------------------------------------
 # INTERFAZ PRINCIPAL Y BARRA LATERAL
 # ---------------------------------------------------------
-st.title("🦶 Plataforma de Preproceso, EDA y Tendencias: Jaipur vs. Prototipo")
+st.title("🦶 Plataforma de Preproceso, EDA y Asistente LLM: Jaipur vs. Prototipo")
 st.markdown(
     "Carga un archivo **`.xlsx` o `.csv`** con la misma estructura de `Promedios y desv.std de Jaipur y prototipo.xlsx` "
-    "mediante el botón o arrastrándolo sobre la plataforma. Ajusta columnas, imputación, umbrales de atípicos y visualizaciones."
+    "mediante el botón o arrastrándolo sobre la plataforma, configura el preproceso y analiza los hallazgos con un LLM."
 )
 
 default_file = "Promedios y desv.std de Jaipur y prototipo.xlsx"
@@ -348,6 +472,28 @@ with st.sidebar:
         index=0,
     )
 
+    st.divider()
+    st.header("5. Asistente LLM (Groq / OpenAI)")
+    llm_provider = st.selectbox("Proveedor LLM:", options=["Groq", "OpenAI"], index=0)
+    api_key_input = st.text_input(
+        f"API Key de {llm_provider}:",
+        type="password",
+        placeholder="gsk_..." if llm_provider == "Groq" else "sk-...",
+        help="Se mantiene en memoria durante tu sesión y no se guarda en el código.",
+    )
+    model_choices = GROQ_MODELS if llm_provider == "Groq" else OPENAI_MODELS
+    selected_model_opt = st.selectbox("Modelo:", options=model_choices, index=0)
+    if selected_model_opt == "Personalizado...":
+        llm_model = st.text_input(
+            "ID de modelo personalizado:",
+            value="openai/gpt-oss-120b" if llm_provider == "Groq" else "gpt-6.2-sol",
+        )
+    else:
+        llm_model = selected_model_opt
+
+    llm_temp = st.slider("Temperatura (creatividad):", min_value=0.0, max_value=1.0, value=0.3, step=0.1)
+
+
 # Ejecutar preproceso
 df_clean, prep_logs, df_out_report = preprocess_biomech_df(
     df_raw=df_selected,
@@ -363,14 +509,13 @@ df_clean, prep_logs, df_out_report = preprocess_biomech_df(
     outlier_action=outlier_action,
 )
 
-# Filtro opcional por 'Variable' (Promedio vs. Desv.Estand) para análisis EDA/Tendencias
-st.sidebar.divider()
-st.sidebar.header("5. Filtro de Análisis")
+# Filtro por 'Variable' para análisis EDA/Tendencias
 if "Variable" in df_clean.columns:
     var_options = ["Todas"] + sorted(df_clean["Variable"].dropna().astype(str).unique().tolist())
-    var_filter = st.sidebar.selectbox("Filtrar por 'Variable':", options=var_options, index=0)
+    var_filter = st.selectbox("Filtrar vista EDA/Tendencias por 'Variable':", options=var_options, index=0)
     df_viz = df_clean if var_filter == "Todas" else df_clean[df_clean["Variable"] == var_filter].copy()
 else:
+    var_filter = "Todas"
     df_viz = df_clean.copy()
 
 # KPIs superiores
@@ -380,12 +525,22 @@ k2.metric("Filas Procesadas", len(df_clean), delta=len(df_clean) - len(df_initia
 k3.metric("Nulos Totales (Post)", int(df_clean.isna().sum().sum()))
 k4.metric("Terrenos Únicos", int(df_clean["Terreno"].nunique()) if "Terreno" in df_clean.columns else 0)
 
+eda_context_str = build_eda_context(
+    df_initial=df_initial,
+    df_clean=df_clean,
+    df_viz=df_viz,
+    prep_logs=prep_logs,
+    df_out_report=df_out_report,
+    var_filter=var_filter,
+)
+
 # Pestañas principales
-tab_prep, tab_eda, tab_trends, tab_data = st.tabs(
+tab_prep, tab_eda, tab_trends, tab_llm, tab_data = st.tabs(
     [
         "🧹 Preproceso y Atípicos",
         "📊 EDA y Distribuciones",
         "📈 Tendencias y Comparativas",
+        "🤖 Hallazgos LLM y Chat EDA",
         "💾 Tabla Limpia y Descarga",
     ]
 )
@@ -535,6 +690,120 @@ with tab_trends:
         corr_mat = df_viz[num_viz_cols].corr(method=corr_type)
         fig_hm = px.imshow(corr_mat, text_auto=".2f", color_continuous_scale="RdBu_r", zmin=-1, zmax=1, title=f"Correlación ({corr_type})")
         st.plotly_chart(fig_hm, use_container_width=True)
+
+with tab_llm:
+    st.subheader("Descripción Automática de Hallazgos con LLM")
+    st.caption(f"Proveedor activo: **{llm_provider}** | Modelo: **`{llm_model}`**")
+
+    col_gen, col_clear = st.columns([2, 1])
+    with col_gen:
+        gen_btn = st.button("✨ Describir Hallazgos del Preproceso y EDA", type="primary", use_container_width=True)
+    with col_clear:
+        if st.button("🗑️ Limpiar Chat", use_container_width=True):
+            st.session_state.eda_chat_messages = []
+            st.rerun()
+
+    if gen_btn:
+        if not api_key_input.strip():
+            st.error(f"Por favor ingresa tu API Key de {llm_provider} en la barra lateral.")
+        else:
+            with st.spinner("Generando hallazgos clave a partir del EDA..."):
+                try:
+                    system_prompt = (
+                        "Eres un analista de datos y biomecánica. Analiza el contexto del preproceso y EDA "
+                        "proporcionado y redacta hallazgos claros, precisos y accionables en español: "
+                        "1) Calidad de datos y limpieza/atípicos, 2) Comparativa Jaipur vs. Prototipo, "
+                        "3) Patrones entre Terrenos y métricas biomecánicas, 4) Correlaciones relevantes. "
+                        "Usa únicamente los datos entregados y no inventes cifras."
+                    )
+                    findings_resp = ask_llm(
+                        provider=llm_provider,
+                        api_key=api_key_input,
+                        model=llm_model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": f"Contexto del EDA:\n\n{eda_context_str}"},
+                        ],
+                        temperature=llm_temp,
+                    )
+                    st.session_state.llm_findings = findings_resp
+                except Exception as e:
+                    st.error(f"Error al consultar el LLM ({llm_provider}): {e}")
+
+    if st.session_state.llm_findings:
+        st.markdown("### Hallazgos Generados")
+        st.markdown(st.session_state.llm_findings)
+    else:
+        st.info("Haz clic en **'Describir Hallazgos del Preproceso y EDA'** para obtener un resumen analítico con tu LLM.")
+
+    st.divider()
+    st.subheader("Exportar Hallazgos y Conversación")
+    export_content = format_findings_export(
+        findings_text=st.session_state.llm_findings,
+        chat_history=st.session_state.eda_chat_messages,
+        provider=llm_provider,
+        model=llm_model,
+        var_filter=var_filter,
+    )
+    exp1, exp2 = st.columns(2)
+    with exp1:
+        st.download_button(
+            label="📄 Exportar Hallazgos (.md)",
+            data=export_content.encode("utf-8"),
+            file_name="hallazgos_eda_llm.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+    with exp2:
+        st.download_button(
+            label="📝 Exportar Hallazgos (.txt)",
+            data=export_content.encode("utf-8"),
+            file_name="hallazgos_eda_llm.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("Chat Interactivo sobre el EDA")
+    for msg in st.session_state.eda_chat_messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    user_question = st.chat_input("Pregunta sobre los promedios, desviaciones, terrenos, atípicos o correlaciones...")
+    if user_question:
+        if not api_key_input.strip():
+            st.error(f"Ingresa tu API Key de {llm_provider} en la barra lateral para chatear.")
+        else:
+            st.session_state.eda_chat_messages.append({"role": "user", "content": user_question})
+            with st.chat_message("user"):
+                st.markdown(user_question)
+
+            with st.chat_message("assistant"):
+                with st.spinner("Analizando tu pregunta sobre el EDA..."):
+                    try:
+                        chat_system = (
+                            "Eres un asistente analítico especializado en el dataset biomecánico (Jaipur vs. Prototipo). "
+                            "Responde en español basándote estrictamente en el contexto del EDA y en los hallazgos "
+                            "previos si existen. Sé directo y cita las métricas exactas del contexto.\n\n"
+                            f"--- CONTEXTO EDA ACTUAL ---\n{eda_context_str}\n\n"
+                            f"--- HALLAZGOS PREVIOS ---\n{st.session_state.llm_findings or 'Ninguno aún.'}"
+                        )
+                        api_messages = [{"role": "system", "content": chat_system}] + [
+                            {"role": m["role"], "content": m["content"]}
+                            for m in st.session_state.eda_chat_messages[-10:]
+                        ]
+                        answer = ask_llm(
+                            provider=llm_provider,
+                            api_key=api_key_input,
+                            model=llm_model,
+                            messages=api_messages,
+                            temperature=llm_temp,
+                        )
+                        st.markdown(answer)
+                        st.session_state.eda_chat_messages.append({"role": "assistant", "content": answer})
+                    except Exception as e:
+                        err_msg = f"Error al obtener respuesta del LLM: {e}"
+                        st.error(err_msg)
 
 with tab_data:
     st.subheader("Dataset Procesado")
